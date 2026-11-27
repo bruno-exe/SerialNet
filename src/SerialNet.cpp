@@ -313,7 +313,6 @@ void SerialNetClass::receivePacket() {
 
 void SerialNetClass::loop() {
   if (state_ == State::Stopped) return;
-  const uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
     if (udpReady_) { udp_.stop(); udpReady_ = false; }
     if (state_ != State::Wifi) { resetSession(); state_ = State::Wifi; }
@@ -327,6 +326,10 @@ void SerialNetClass::loop() {
   // Limite por iteracao para nao monopolizar o loop da aplicacao.
   // receivePacket() chama parsePacket() exatamente uma vez por datagrama.
   for (int i = 0; i < 8; ++i) receivePacket();
+  // receivePacket() pode aceitar REGISTER_OK e gravar activationMs_ usando
+  // millis(). O tempo dos timeouts deve ser lido depois desse processamento;
+  // caso contrario, a subtracao unsigned parece um timeout de ~2^32 ms.
+  const uint32_t now = millis();
   if (state_ == State::Registering &&
       (registerMessage_ == 0 || now - registerMs_ >= REGISTER_RETRY_MS))
     sendRegister(now);
