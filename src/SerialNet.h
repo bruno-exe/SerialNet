@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <type_traits>
 
 // Valores positivos indicam sucesso. Uma escrita UDP local (SNET_SENT) nao
 // confirma entrega; somente SNET_DELIVERED confirma ACK autenticado do peer.
@@ -24,16 +25,18 @@ enum SerialNetResult : int {
   SNET_REJECTED = -7,
   SNET_PEER_OFFLINE = -8,
   SNET_NOT_ALLOWED = -9,
-  SNET_BUSY = -10
+  SNET_BUSY = -10,
+  SNET_NO_DESTINATION = -11
 };
 
 struct SerialNetConfig {
   uint32_t id = 0;
-  uint32_t peerId = 0;
+  uint32_t peerId = 0;            // Destino inicial opcional; 0 = escolher no primeiro print/printc.
   const char* keyHex = nullptr;       // 64 caracteres hexadecimais = 32 bytes.
-  IPAddress relayIP;
-  uint16_t relayPort = 3333;
+  IPAddress relayIP = IPAddress(0, 0, 0, 0); // Opcional: zero usa DNS serialnet.com.br.
+  uint16_t relayPort = 53333;     // Porta UDP padrao do relay Raspberry Pi.
   uint16_t localPort = 40010;
+  uint32_t confirmTimeoutMs = 4500; // Espera maxima pelo ACK de printc/writec.
 };
 
 class SerialNetClass {
@@ -44,20 +47,31 @@ public:
   // A aplicacao pode chamar begin() antes ou depois de conectar a rede.
   // loop() espera Wi-Fi conectado e entao inicia UDP/registro RLY1.
   int begin(const SerialNetConfig& config);
+  // Overload legado; para o Raspberry, prefira begin(config) sem relayIP.
   int begin(uint32_t id, uint32_t peerId, const char* keyHex, IPAddress relayIP,
-            uint16_t relayPort = 3333, uint16_t localPort = 40010);
+            uint16_t relayPort = 53333, uint16_t localPort = 40010);
   void loop();
   int waitReady(uint32_t timeoutMs = 15000);
   bool ready() const {
     return state_ == State::Active && udpReady_ && WiFi.status() == WL_CONNECTED;
   }
 
-  // confirm=false: DATA_FAST, sem garantia de entrega. confirm=true:
-  // DATA_RELIABLE; bloqueia ate ACK/erro/timeout e retransmite a cada 1 s.
-  // Retorna um SerialNetResult; texto e enviado sem '\0'.
-  int print(const char* text, bool confirm = false, uint32_t timeoutMs = 4500);
-  int write(const uint8_t* bytes, size_t length, bool confirm = false,
-            uint32_t timeoutMs = 4500);
+  // destinationId=0 usa o ultimo ID selecionado (ou cfg.peerId inicial).
+  // print/write: DATA_FAST, sem confirmacao. printc/writec: DATA_RELIABLE,
+  // espera ACK pelo prazo definido em cfg.confirmTimeoutMs.
+  // Um ID valido informado torna-se o novo destino padrao, mesmo se o envio falhar.
+  int print(const char* text, uint32_t destinationId = 0);
+  int printc(const char* text, uint32_t destinationId = 0);
+  int write(const uint8_t* bytes, size_t length, uint32_t destinationId = 0);
+  int writec(const uint8_t* bytes, size_t length, uint32_t destinationId = 0);
+  // Impede que print("ola", true) da API antiga seja interpretado como ID 1.
+  template <typename T,
+            typename std::enable_if<std::is_same<T, bool>::value, int>::type = 0>
+  int print(const char*, T) = delete;
+  template <typename T,
+            typename std::enable_if<std::is_same<T, bool>::value, int>::type = 0>
+  int write(const uint8_t*, size_t, T) = delete;
+  uint32_t lastDestination() const { return lastPeer_; }
 
   // Retira um pacote recebido; o ACK confiavel e emitido depois de copia-lo
   // para o inbox interno, nao depois de sua aplicacao processar o conteudo.
@@ -76,6 +90,7 @@ private:
   static constexpr size_t MAX_UDP = 1200;
   static constexpr size_t RECENT = 64;
   struct RecentMessage {
+    uint32_t source = 0;
     uint64_t id = 0;
     uint64_t ackId = 0;
     uint32_t fingerprint = 0;
@@ -95,7 +110,8 @@ private:
   void receivePacket();
   void handleData(uint8_t type, uint16_t flags, uint32_t source,
                   uint64_t message, const uint8_t* payload, size_t length);
-  void sendAck(uint64_t message, uint64_t ackId, bool duplicate);
+  void sendAck(uint32_t source, uint64_t message, uint64_t ackId, bool duplicate);
+  int sendData(const uint8_t* bytes, size_t length, uint32_t destinationId, bool confirm);
   bool acceptCounter(uint64_t counter);
   uint64_t random64();
   int setResult(int value) { lastResult_ = value; return value; }
@@ -104,6 +120,10 @@ private:
   WiFiUDP udp_;
   State state_ = State::Stopped;
   bool udpReady_ = false;
+  bool relayIpOverride_ = false;
+  bool dnsAttempted_ = false;
+  uint32_t lastDnsMs_ = 0;
+  uint32_t lastPeer_ = 0;
   uint8_t key_[32] = {};
   uint8_t tx_[MAX_UDP] = {};
   uint8_t rx_[MAX_UDP] = {};
@@ -116,6 +136,7 @@ private:
   uint32_t heartbeatMs_ = 0, replyMs_ = 0;
 
   bool waitingAck_ = false;
+  uint32_t pendingPeer_ = 0;
   uint64_t pendingMessage_ = 0;
   uint8_t pending_[MAX_PAYLOAD] = {};
   size_t pendingLength_ = 0;

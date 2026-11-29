@@ -1,6 +1,6 @@
 {
   "name": "SerialNet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cliente Wi-Fi ESP32 para relay RLY1",
   "frameworks": ["arduino"],
   "platforms": ["espressif32"],

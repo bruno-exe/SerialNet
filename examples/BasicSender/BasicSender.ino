@@ -7,8 +7,8 @@
 #define WIFI_PASSWORD  "SUA_SENHA"
 
 // ===== 2. IDENTIDADE RLY1: um ID e uma chave DIFERENTES por ESP32 =====
-// Exemplo para cliente 202 enviando ao 203. No outro cliente, inverta os IDs,
-// use a chave cadastrada para 203 e escolha outra porta local (ex.: 40003).
+// Exemplo para cliente 202 enviando ao 203. No outro cliente, use a chave
+// cadastrada para 203 e escolha outra porta local (ex.: 40003).
 #define DEVICE_ID      202
 #define PEER_ID        203
 #define PRIVATE_C_KEY  "COLOQUE_AQUI_OS_64_DIGITOS_HEXADECIMAIS_DA_CHAVE_DESTE_ID"
@@ -32,17 +32,19 @@ void setup() {
   // Pode ser chamado mesmo que o Wi-Fi esteja desligado neste momento.
   SerialNetConfig cfg;
   cfg.id = DEVICE_ID;           // Identidade deste ESP32 no relay.
-  cfg.peerId = PEER_ID;         // Destinatario padrao dos dados.
   cfg.keyHex = PRIVATE_C_KEY;   // Chave privada de DEVICE_ID: 64 digitos hex.
-  cfg.relayIP = IPAddress(45, 65, 215, 201); // IP publico do relay; atualize.
-  cfg.relayPort = 3333;         // Porta UDP do relay no roteador/ESP32-S3.
   cfg.localPort = LOCAL_UDP_PORT; // Porta UDP deste cliente.
+  cfg.confirmTimeoutMs = 4500; // Prazo do printc(), definido uma vez no setup.
+  // A biblioteca usa serialnet.com.br:53333 (relay Raspberry Pi) por padrao.
+  // Se estiver na mesma LAN do Pi e o roteador nao oferecer NAT loopback:
+  // cfg.relayIP = IPAddress(192, 168, 101, 103);
+  // A porta 53333/UDP externa deve ser encaminhada ao Raspberry Pi.
 
   const int inicio = NetSerial.begin(cfg);
   Serial.printf("[APP] SerialNet: %s (%d)\n",
                 NetSerial.resultText(inicio), inicio);
   if (inicio == SNET_INVALID_CONFIG) {
-    Serial.println("[APP] Corrija ID, IP, portas e chave de 64 digitos hex.");
+    Serial.println("[APP] Corrija ID, porta, prazo e chave de 64 digitos hex.");
     return;
   }
 
@@ -62,12 +64,17 @@ void loop() {
   if (NetSerial.ready() && millis() - ultimoEnvioMs >= 1000) {
     ultimoEnvioMs = millis();
 
-    // Envio confiavel: espera ACK do ESP32 destinatario por ate 4,5 s.
-    // Ate tres retransmissoes sao feitas internamente com o mesmo message_id.
-    // Para enviar sem esperar ACK, use NetSerial.print("ola") sem o 'true'.
-    const int resultado = NetSerial.print("ola", true, 4500);
+    // Envio confiavel ao ID 203. O 'c' significa confirmacao por ACK.
+    // O ID 203 passa a ser o ultimo destino selecionado, mesmo se falhar.
+    const int resultado = NetSerial.printc("ola", PEER_ID);
     Serial.printf("[APP] Envio: %s (%d)\n",
                   NetSerial.resultText(resultado), resultado);
+
+    // Sem 'c': envia sem aguardar ACK para o ultimo destino (203).
+    // SNET_SENT confirma apenas a escrita UDP local, NAO a entrega.
+    const int rapido = NetSerial.print("ola sem confirmacao");
+    Serial.printf("[APP] Rapido: %s (%d)\n",
+                  NetSerial.resultText(rapido), rapido);
   }
 
   // Retira o ultimo pacote recebido. O payload pode ser binario; aqui so

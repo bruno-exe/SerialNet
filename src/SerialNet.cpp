@@ -13,6 +13,8 @@ constexpr size_t PREFIX = 44, TAG = 16;
 constexpr uint32_t REGISTER_RETRY_MS = 2500, ACTIVATE_TIMEOUT_MS = 3000;
 constexpr uint32_t HEARTBEAT_MS = 10000, SESSION_TIMEOUT_MS = 20000;
 constexpr uint32_t RETRY_MS = 1000;
+constexpr uint32_t DNS_RETRY_MS = 5000;
+constexpr char DEFAULT_RELAY_HOST[] = "serialnet.com.br";
 
 void put16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
 void put32(uint8_t* p, uint32_t v) {
@@ -63,6 +65,7 @@ const char* SerialNetClass::resultText(int result) {
     case SNET_PEER_OFFLINE: return "relay informou peer offline";
     case SNET_NOT_ALLOWED: return "relay negou roteamento";
     case SNET_BUSY: return "outro envio confiavel em andamento";
+    case SNET_NO_DESTINATION: return "destinatario nao definido";
     default: return "resultado desconhecido";
   }
 }
@@ -91,12 +94,19 @@ int SerialNetClass::begin(const SerialNetConfig& c) {
   if (state_ != State::Stopped) udp_.stop();
   state_ = State::Stopped;
   udpReady_ = false;
-  if (c.id == 0 || c.peerId == 0 || c.peerId == c.id ||
+  if (c.id == 0 || c.id == 0xffffffffUL || c.peerId == c.id ||
+      c.peerId == 0xffffffffUL ||
       c.relayPort == 0 || c.localPort == 0 ||
-      c.relayIP == IPAddress(0, 0, 0, 0) || !decodeKey(c.keyHex))
+      c.confirmTimeoutMs == 0 || c.confirmTimeoutMs > 60000 ||
+      !decodeKey(c.keyHex))
     return setResult(SNET_INVALID_CONFIG);
   config_ = c;
   config_.keyHex = nullptr; // O segredo fica apenas na forma binaria.
+  relayIpOverride_ = c.relayIP != IPAddress(0, 0, 0, 0);
+  dnsAttempted_ = false;
+  lastDnsMs_ = 0;
+  lastPeer_ = c.peerId;
+  pendingPeer_ = 0;
   waitingAck_ = inboxFull_ = false;
   memset(recent_, 0, sizeof(recent_));
   recentNext_ = receivedCount_ = droppedCount_ = 0;
@@ -199,17 +209,20 @@ bool SerialNetClass::acceptCounter(uint64_t counter) {
   return true;
 }
 
-void SerialNetClass::sendAck(uint64_t message, uint64_t ackId, bool duplicate) {
+void SerialNetClass::sendAck(uint32_t source, uint64_t message,
+                             uint64_t ackId, bool duplicate) {
   uint8_t payload[12] = {};
   put64(payload, message); // status 0=RECEIVED; tres bytes reservados zerados.
   sendPacket(DELIVERED_ACK, RESPONSE | (duplicate ? RETRANSMISSION : 0),
-             config_.peerId, ackId, session_, ++txCounter_, payload, sizeof(payload));
+             source, ackId, session_, ++txCounter_, payload, sizeof(payload));
 }
 
 void SerialNetClass::handleData(uint8_t type, uint16_t flags, uint32_t source,
                                 uint64_t message, const uint8_t* payload,
                                 size_t length) {
-  if (source != config_.peerId || message == 0) { ++droppedCount_; return; }
+  if (source == 0 || source == config_.id || message == 0) {
+    ++droppedCount_; return;
+  }
   const bool reliable = type == DATA_RELIABLE &&
       (flags == ACK_REQUESTED || flags == (ACK_REQUESTED | RETRANSMISSION));
   if (!reliable && !(type == DATA_FAST && flags == 0)) {
@@ -217,13 +230,13 @@ void SerialNetClass::handleData(uint8_t type, uint16_t flags, uint32_t source,
   }
   if (reliable) {
     for (const RecentMessage& item : recent_) {
-      if (item.id == message) {
+      if (item.source == source && item.id == message) {
         // Nunca confirmar um ID antigo reutilizado com conteudo diferente.
         if (item.length != length || item.fingerprint != fingerprint(payload, length)) {
           ++droppedCount_;
           return;
         }
-        sendAck(message, item.ackId, true);
+        sendAck(source, message, item.ackId, true);
         return;
       }
     }
@@ -236,11 +249,12 @@ void SerialNetClass::handleData(uint8_t type, uint16_t flags, uint32_t source,
   ++receivedCount_;
   if (reliable) {
     RecentMessage& item = recent_[recentNext_++ % RECENT];
+    item.source = source;
     item.id = message;
     item.ackId = random64();
     item.length = static_cast<uint16_t>(length);
     item.fingerprint = fingerprint(payload, length);
-    sendAck(message, item.ackId, false);
+    sendAck(source, message, item.ackId, false);
   }
 }
 
@@ -288,7 +302,7 @@ void SerialNetClass::receivePacket() {
   if (type == DATA_FAST || type == DATA_RELIABLE) {
     replyMs_ = millis();
     handleData(type, flags, source, message, payload, length);
-  } else if (type == DELIVERED_ACK && source == config_.peerId &&
+  } else if (type == DELIVERED_ACK && source == pendingPeer_ &&
              (flags == RESPONSE || flags == (RESPONSE | RETRANSMISSION)) &&
              length == 12 && message != 0 && payload[8] <= 3 && payload[9] == 0 &&
              payload[10] == 0 && payload[11] == 0 &&
@@ -315,8 +329,22 @@ void SerialNetClass::loop() {
   if (state_ == State::Stopped) return;
   if (WiFi.status() != WL_CONNECTED) {
     if (udpReady_) { udp_.stop(); udpReady_ = false; }
+    if (!relayIpOverride_) {
+      config_.relayIP = IPAddress(0, 0, 0, 0);
+      dnsAttempted_ = false;
+    }
     if (state_ != State::Wifi) { resetSession(); state_ = State::Wifi; }
     return;
+  }
+  if (config_.relayIP == IPAddress(0, 0, 0, 0)) {
+    const uint32_t now = millis();
+    if (dnsAttempted_ && now - lastDnsMs_ < DNS_RETRY_MS) return;
+    dnsAttempted_ = true;
+    lastDnsMs_ = now;
+    IPAddress resolved;
+    if (!WiFi.hostByName(DEFAULT_RELAY_HOST, resolved) ||
+        resolved == IPAddress(0, 0, 0, 0)) return;
+    config_.relayIP = resolved;
   }
   if (!udpReady_) {
     if (!udp_.begin(config_.localPort)) return;
@@ -349,29 +377,52 @@ int SerialNetClass::waitReady(uint32_t timeoutMs) {
                    WiFi.status() == WL_CONNECTED ? SNET_TIMEOUT : SNET_NO_WIFI);
 }
 
-int SerialNetClass::print(const char* text, bool confirm, uint32_t timeoutMs) {
+int SerialNetClass::print(const char* text, uint32_t destinationId) {
   if (!text) return setResult(SNET_INVALID_CONFIG);
-  return write(reinterpret_cast<const uint8_t*>(text), strlen(text),
-               confirm, timeoutMs);
+  return sendData(reinterpret_cast<const uint8_t*>(text), strlen(text),
+                  destinationId, false);
 }
 
-int SerialNetClass::write(const uint8_t* bytes, size_t length, bool confirm,
-                          uint32_t timeoutMs) {
+int SerialNetClass::printc(const char* text, uint32_t destinationId) {
+  if (!text) return setResult(SNET_INVALID_CONFIG);
+  return sendData(reinterpret_cast<const uint8_t*>(text), strlen(text),
+                  destinationId, true);
+}
+
+int SerialNetClass::write(const uint8_t* bytes, size_t length,
+                           uint32_t destinationId) {
+  return sendData(bytes, length, destinationId, false);
+}
+
+int SerialNetClass::writec(const uint8_t* bytes, size_t length,
+                            uint32_t destinationId) {
+  return sendData(bytes, length, destinationId, true);
+}
+
+int SerialNetClass::sendData(const uint8_t* bytes, size_t length,
+                             uint32_t destinationId, bool confirm) {
   if (length > MAX_PAYLOAD) return setResult(SNET_TOO_LARGE);
   if (length && !bytes) return setResult(SNET_INVALID_CONFIG);
   if (state_ == State::Stopped) return setResult(SNET_INVALID_CONFIG);
+  if (destinationId != 0) {
+    if (destinationId == config_.id || destinationId == 0xffffffffUL)
+      return setResult(SNET_INVALID_CONFIG);
+    lastPeer_ = destinationId;
+  }
+  if (lastPeer_ == 0) return setResult(SNET_NO_DESTINATION);
+  const uint32_t peer = lastPeer_;
   if (WiFi.status() != WL_CONNECTED) return setResult(SNET_NO_WIFI);
   loop();
   if (!ready()) return setResult(SNET_NOT_READY);
   if (waitingAck_) return setResult(SNET_BUSY);
   const uint64_t message = random64();
   if (!confirm) {
-    const bool ok = sendPacket(DATA_FAST, 0, config_.peerId, message,
+    const bool ok = sendPacket(DATA_FAST, 0, peer, message,
                                session_, ++txCounter_, bytes, length);
     return setResult(ok ? SNET_SENT : SNET_UDP_ERROR);
   }
-  if (timeoutMs == 0) return setResult(SNET_INVALID_CONFIG);
   pendingMessage_ = message;
+  pendingPeer_ = peer;
   pendingLength_ = length;
   if (length) memcpy(pending_, bytes, length);
   waitingAck_ = true;
@@ -379,16 +430,18 @@ int SerialNetClass::write(const uint8_t* bytes, size_t length, bool confirm,
   const uint32_t start = millis();
   uint32_t lastAttempt = start;
   uint8_t retries = 0;
-  bool sent = sendPacket(DATA_RELIABLE, ACK_REQUESTED, config_.peerId,
+  bool sent = sendPacket(DATA_RELIABLE, ACK_REQUESTED, peer,
                          message, session_, ++txCounter_, pending_, length);
-  while (waitingAck_ && millis() - start < timeoutMs) {
+  while (waitingAck_ && millis() - start < config_.confirmTimeoutMs) {
     loop();
     if (WiFi.status() != WL_CONNECTED) {
       waitingAck_ = false;
+      pendingPeer_ = 0;
       return setResult(SNET_NO_WIFI);
     }
     if (!ready()) {
       waitingAck_ = false;
+      pendingPeer_ = 0;
       return setResult(SNET_NOT_READY);
     }
     const uint32_t now = millis();
@@ -396,7 +449,7 @@ int SerialNetClass::write(const uint8_t* bytes, size_t length, bool confirm,
       ++retries;
       lastAttempt = now;
       sent = sendPacket(DATA_RELIABLE, ACK_REQUESTED | RETRANSMISSION,
-                        config_.peerId, message, session_, ++txCounter_,
+                        peer, message, session_, ++txCounter_,
                         pending_, pendingLength_) || sent;
     }
     delay(1);
@@ -404,6 +457,7 @@ int SerialNetClass::write(const uint8_t* bytes, size_t length, bool confirm,
   const int result = waitingAck_ ? (sent ? SNET_TIMEOUT : SNET_UDP_ERROR)
                                  : deliveryResult_;
   waitingAck_ = false;
+  pendingPeer_ = 0;
   return setResult(result);
 }
 
